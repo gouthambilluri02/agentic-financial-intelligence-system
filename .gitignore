@@ -4,8 +4,21 @@ __pycache__/
 *.py[cod]
 *.pyo
 
-# Environment files
+# Testing / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment
 .env
+.env.*
+!.env.example
+
+# Frontend
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
 
 # macOS
 .DS_Store
@@ -15,4 +28,3 @@ __pycache__/
 
 # Logs
 *.log
-.env.*
