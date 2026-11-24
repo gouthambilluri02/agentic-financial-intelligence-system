@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, HTTPException
 
 from backend.app.agents.financial_agent import FinancialAgent
@@ -6,6 +8,8 @@ from backend.app.schemas.query import (
     QueryResponse,
 )
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1",
@@ -122,14 +126,24 @@ def ask_financial_question(
                 "deterministic_answer_used",
                 False,
             ),
+            disclaimer=result.get(
+                "disclaimer",
+            ),
+            guardrails=result.get(
+                "guardrails",
+                {},
+            ),
         )
 
     except Exception as error:
+        # Log the details on the server; never send internals to the client.
+        logger.exception("Financial question failed.")
+
         raise HTTPException(
             status_code=500,
             detail=(
                 "The financial question could not be processed. "
-                f"Reason: {error}"
+                "Please try again."
             ),
         ) from error
 

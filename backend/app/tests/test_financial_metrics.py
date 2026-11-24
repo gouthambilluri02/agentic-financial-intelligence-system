@@ -140,9 +140,9 @@ class TestMetricDetection:
             ("What was the company's profit?", "net_income"),
             ("Show annual earnings.", "net_income"),
             ("What was operating income?", "operating_income"),
-            ("Show operating profit.", "net_income"),
+            ("Show operating profit.", "operating_income"),
             ("What was EPS?", "eps"),
-            ("Show earnings per share.", "net_income"),
+            ("Show earnings per share.", "eps"),
             ("What was cash flow?", "cash_flow"),
             ("Show operating cash flow.", "cash_flow"),
             ("What were assets?", "assets"),
@@ -271,7 +271,7 @@ class TestMetricPrecedence:
 
 
 class TestOverlappingKeywordPrecedence:
-    """Tests for overlapping phrases and configured metric order."""
+    """Tests for overlapping phrases: the longer phrase wins."""
 
     @pytest.mark.parametrize(
         "question",
@@ -281,12 +281,12 @@ class TestOverlappingKeywordPrecedence:
             "OPERATING PROFIT",
         ],
     )
-    def test_operating_profit_matches_net_income_first(
+    def test_operating_profit_matches_operating_income(
         self,
         detector: FinancialMetricDetector,
         question: str,
     ) -> None:
-        assert detector.detect_metric(question) == "net_income"
+        assert detector.detect_metric(question) == "operating_income"
 
     @pytest.mark.parametrize(
         "question",
@@ -296,12 +296,28 @@ class TestOverlappingKeywordPrecedence:
             "EARNINGS PER SHARE",
         ],
     )
-    def test_earnings_per_share_matches_net_income_first(
+    def test_earnings_per_share_matches_eps(
         self,
         detector: FinancialMetricDetector,
         question: str,
     ) -> None:
-        assert detector.detect_metric(question) == "net_income"
+        assert detector.detect_metric(question) == "eps"
+
+    @pytest.mark.parametrize(
+        ("question", "expected"),
+        [
+            ("Compare net income and earnings per share.", "net_income"),
+            ("Show profit and operating profit.", "net_income"),
+            ("Show operating profit and EPS.", "operating_income"),
+        ],
+    )
+    def test_standalone_keyword_still_counts_next_to_longer_phrase(
+        self,
+        detector: FinancialMetricDetector,
+        question: str,
+        expected: str,
+    ) -> None:
+        assert detector.detect_metric(question) == expected
 
     def test_free_cash_flow_matches_cash_flow(
         self,

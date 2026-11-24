@@ -36,6 +36,13 @@ export interface QueryResponse {
   executed_tools?: string[];
   successful_tools?: string[];
   failed_tools?: string[];
+
+  disclaimer?: string;
+  guardrails?: {
+    input?: { action?: string; reasons?: string[] };
+    output?: { passed?: boolean; issues?: string[] };
+    summary?: string;
+  };
 }
 
 interface QueryRequest {

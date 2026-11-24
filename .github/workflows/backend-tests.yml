@@ -58,3 +58,51 @@ jobs:
           name: coverage-python-${{ matrix.python-version }}
           path: coverage.xml
           if-no-files-found: ignore
+
+  evals:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-bge-small-en-v1.5
+
+      - name: Run eval suites
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python -m backend.evals.run_evals \
+            --suite all \
+            --baseline backend/evals/baseline.json
+
+      - name: Add eval report to job summary
+        if: always()
+        run: |
+          if [ -f backend/evals/reports/latest.md ]; then
+            cat backend/evals/reports/latest.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: backend/evals/reports/
+          if-no-files-found: ignore

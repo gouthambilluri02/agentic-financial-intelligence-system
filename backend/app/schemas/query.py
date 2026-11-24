@@ -11,6 +11,7 @@ class QueryRequest(BaseModel):
     question: str = Field(
         ...,
         min_length=3,
+        max_length=4000,
         description="Financial question to ask about the reports.",
         examples=[
             "Calculate Apple's revenue growth.",
@@ -134,3 +135,9 @@ class QueryResponse(BaseModel):
     retrieval_sufficient: bool = False
 
     deterministic_answer_used: bool = False
+
+    disclaimer: str | None = None
+
+    guardrails: dict[str, Any] = Field(
+        default_factory=dict
+    )
