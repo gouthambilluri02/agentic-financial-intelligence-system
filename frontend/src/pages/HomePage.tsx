@@ -133,6 +133,12 @@ export function HomePage() {
                         {message.content}
                       </ReactMarkdown>
                     </div>
+
+                    {message.response?.disclaimer && (
+                      <p className="response-disclaimer">
+                        {message.response.disclaimer}
+                      </p>
+                    )}
                   </div>
                 );
               })}

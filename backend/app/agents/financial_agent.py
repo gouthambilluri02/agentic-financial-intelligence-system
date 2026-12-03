@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import logging
 import os
+import re
 from typing import Any
 
 import ollama
+
+from backend.app.guardrails import (
+    DISCLAIMER,
+    InputGuard,
+    InputGuardResult,
+    OutputGuard,
+)
 
 from backend.app.services.company_detector import CompanyDetector
 from backend.app.services.confidence_scoring_service import (
@@ -40,6 +49,24 @@ OLLAMA_HOST = os.getenv(
     "OLLAMA_HOST",
     "http://127.0.0.1:11434",
 )
+
+# Fixed sampling so the same question gives the same answer, which makes
+# evals and bug reports reproducible.
+OLLAMA_OPTIONS = {
+    "temperature": 0,
+    "seed": 42,
+}
+
+# Confidence is capped here when an output guardrail flags the answer.
+GUARDRAIL_CONFIDENCE_CAP = 0.4
+
+ADVICE_REQUEST_INSTRUCTION = (
+    "IMPORTANT: The user asked for investment advice. Do not give buy, "
+    "sell, or hold recommendations, price targets, or forecasts. Report "
+    "only what the filings state.\n\n"
+)
+
+logger = logging.getLogger(__name__)
 
 
 class FinancialAgent:
@@ -102,6 +129,9 @@ class FinancialAgent:
 
         self.memory = ConversationMemory()
 
+        self.input_guard = InputGuard()
+        self.output_guard = OutputGuard(add_disclaimer=False)
+
     def process_question(
         self,
         question: str,
@@ -118,6 +148,17 @@ class FinancialAgent:
 
         if not cleaned_question:
             return self._empty_question_response()
+
+        input_result = self.input_guard.check_text(
+            cleaned_question
+        )
+
+        if input_result.blocked:
+            return self._guardrail_block_response(
+                input_result
+            )
+
+        cleaned_question = input_result.sanitized_question
 
         detected_companies = (
             self.company_detector.detect_companies(
@@ -136,6 +177,20 @@ class FinancialAgent:
                 cleaned_question
             )
         )
+
+        input_result = self.input_guard.check_scope(
+            input_result,
+            companies=detected_companies,
+            metric=detected_metric,
+            has_conversation_context=bool(
+                self.memory.get_last_question()
+            ),
+        )
+
+        if input_result.blocked:
+            return self._guardrail_block_response(
+                input_result
+            )
 
         resolved_companies = self._resolve_companies(
             detected_companies
@@ -302,6 +357,8 @@ class FinancialAgent:
                 retrieval_sufficient=False,
                 deterministic_answer_used=False,
                 response_generation_status="limited",
+                question=cleaned_question,
+                input_result=input_result,
             )
 
         deterministic_answer = (
@@ -340,6 +397,8 @@ class FinancialAgent:
                 retrieval_sufficient=retrieval_sufficient,
                 deterministic_answer_used=True,
                 response_generation_status="success",
+                question=cleaned_question,
+                input_result=input_result,
             )
 
         if (
@@ -395,6 +454,8 @@ class FinancialAgent:
                 retrieval_sufficient=retrieval_sufficient,
                 deterministic_answer_used=False,
                 response_generation_status=generation_status,
+                question=cleaned_question,
+                input_result=input_result,
             )
 
         report_context = self._build_context(
@@ -442,11 +503,15 @@ class FinancialAgent:
             user_prompt
         )
 
+        if input_result.flags.get("investment_advice_request"):
+            user_prompt = ADVICE_REQUEST_INSTRUCTION + user_prompt
+
         response_generation_status = "success"
 
         try:
             response = self.ollama_client.chat(
                 model=OLLAMA_MODEL,
+                options=OLLAMA_OPTIONS,
                 messages=[
                     {
                         "role": "system",
@@ -469,13 +534,16 @@ class FinancialAgent:
             }:
                 response_generation_status = "failed"
 
-        except Exception as error:
+        except Exception:
+            logger.exception("Language model call failed.")
+
             response_generation_status = "failed"
 
             answer = (
                 "The financial information was retrieved, but the "
                 "language model could not generate the final "
-                f"explanation. Reason: {error}"
+                "explanation. Please check that Ollama is running "
+                "and try again."
             )
 
         self._update_memory(
@@ -490,6 +558,7 @@ class FinancialAgent:
             retrieved_chunks=retrieved_chunks,
             calculation=calculation_result,
             comparison=comparison_result,
+            calculated_comparison=calculated_comparison_result,
             risk_analysis=risk_result,
             selected_tool=selected_tool,
             execution_plan=execution_plan,
@@ -503,6 +572,8 @@ class FinancialAgent:
             retrieval_sufficient=retrieval_sufficient,
             deterministic_answer_used=False,
             response_generation_status=response_generation_status,
+            question=cleaned_question,
+            input_result=input_result,
         )
 
     def _generate_risk_answer(
@@ -552,6 +623,7 @@ class FinancialAgent:
         try:
             response = self.ollama_client.chat(
                 model=OLLAMA_MODEL,
+                options=OLLAMA_OPTIONS,
                 messages=[
                     {
                         "role": "system",
@@ -576,11 +648,13 @@ class FinancialAgent:
 
             return answer, "success"
 
-        except Exception as error:
+        except Exception:
+            logger.exception("Language model call failed for risk answer.")
+
             return (
                 "The risk evidence was extracted successfully, "
                 "but the final explanation could not be generated. "
-                f"Reason: {error}",
+                "Please check that Ollama is running and try again.",
                 "failed",
             )
 
@@ -605,6 +679,8 @@ class FinancialAgent:
         retrieval_sufficient: bool,
         deterministic_answer_used: bool,
         response_generation_status: str,
+        question: str = "",
+        input_result: InputGuardResult | None = None,
     ) -> dict[str, Any]:
         """
         Build one consistent agent response.
@@ -649,8 +725,21 @@ class FinancialAgent:
             )
         )
 
+        answer, confidence, guardrails = self._apply_output_guardrails(
+            answer=answer,
+            confidence=confidence,
+            question=question,
+            retrieved_chunks=retrieved_chunks,
+            execution_result=execution_result,
+            input_result=input_result,
+        )
+
+        guardrails["summary"] = self._describe_guardrails(guardrails)
+
         return {
             "answer": answer,
+            "disclaimer": DISCLAIMER,
+            "guardrails": guardrails,
             "confidence": confidence,
             "sources": sources,
             "execution_trace": execution_trace,
@@ -695,6 +784,149 @@ class FinancialAgent:
                 deterministic_answer_used
             ),
         }
+
+    def _apply_output_guardrails(
+        self,
+        answer: str,
+        confidence: Any,
+        question: str,
+        retrieved_chunks: list[dict[str, Any]],
+        execution_result: dict[str, Any],
+        input_result: InputGuardResult | None,
+    ) -> tuple[str, Any, dict[str, Any]]:
+        """
+        Run the output guardrails and lower confidence when the answer
+        contains figures that cannot be traced to the evidence.
+        """
+
+        unsupported = []
+
+        if input_result is not None:
+            unsupported = input_result.flags.get(
+                "unsupported_companies",
+                [],
+            )
+
+        if unsupported:
+            answer = (
+                f"{answer.rstrip()}\n\n"
+                "> The loaded reports do not cover "
+                f"{', '.join(unsupported)}, so they are not included."
+            )
+
+        evidence_texts = [
+            chunk.get("content", "")
+            for chunk in retrieved_chunks
+            if isinstance(chunk, dict)
+            and isinstance(chunk.get("content"), str)
+        ]
+
+        prompt_context = execution_result.get("prompt_context")
+
+        if isinstance(prompt_context, str):
+            evidence_texts.append(prompt_context)
+
+        output_result = self.output_guard.check(
+            answer=answer,
+            evidence_texts=evidence_texts,
+            tool_outputs=execution_result.get("tool_outputs"),
+            question=question,
+        )
+
+        if not output_result.passed and isinstance(confidence, dict):
+            confidence = dict(confidence)
+            score = min(
+                float(confidence.get("score", 0.0) or 0.0),
+                GUARDRAIL_CONFIDENCE_CAP,
+            )
+            confidence["score"] = round(score, 4)
+            confidence["percentage"] = round(score * 100, 1)
+            confidence["level"] = "low"
+            confidence["reasons"] = [
+                *confidence.get("reasons", []),
+                "Output guardrails flagged: "
+                + ", ".join(output_result.issues)
+                + ".",
+            ]
+
+        guardrails = {
+            "input": (
+                input_result.to_dict()
+                if input_result is not None
+                else {"action": "allow", "reasons": [], "flags": {}}
+            ),
+            "output": output_result.to_dict(),
+        }
+
+        return output_result.answer, confidence, guardrails
+
+    @staticmethod
+    def _describe_guardrails(guardrails: dict[str, Any]) -> str:
+        notes: list[str] = []
+
+        input_reasons = guardrails["input"].get("reasons", [])
+        output_issues = guardrails["output"].get("issues", [])
+        output_flags = guardrails["output"].get("flags", {})
+
+        if "pii_redacted" in input_reasons:
+            notes.append("personal data was redacted from the question")
+
+        if output_issues:
+            notes.append("flagged: " + ", ".join(output_issues))
+
+        cleaned = [
+            flag.replace("_", " ")
+            for flag in (
+                "investment_advice_removed",
+                "internal_details_removed",
+                "latex_removed",
+            )
+            if flag in output_flags
+        ]
+
+        if cleaned:
+            notes.append("cleaned: " + ", ".join(cleaned))
+
+        if not notes:
+            return "Input and output checks passed."
+
+        return "Guardrails " + "; ".join(notes) + "."
+
+    def _guardrail_block_response(
+        self,
+        input_result: InputGuardResult,
+    ) -> dict[str, Any]:
+        """
+        Return a polite refusal without retrieval, tools, or the LLM.
+        Memory is not updated, so a blocked question cannot steer the
+        next one.
+        """
+
+        response = self._empty_question_response()
+        reason = input_result.reasons[-1] if input_result.reasons else "blocked"
+
+        response["answer"] = input_result.message or (
+            "I can't answer that question."
+        )
+        response["confidence"]["reasons"] = [
+            f"The question was blocked by an input guardrail ({reason})."
+        ]
+        response["execution_trace"] = [
+            {
+                "step": 1,
+                "component": "guardrails",
+                "status": "blocked",
+                "duration_ms": None,
+                "details": f"Input guardrail blocked the question: {reason}.",
+            }
+        ]
+        response["guardrails"] = {
+            "input": input_result.to_dict(),
+            "output": {"passed": True, "issues": [], "flags": {}},
+            "summary": f"Input guardrail blocked the question: {reason}.",
+        }
+
+        return response
 
     @staticmethod
     def _apply_response_generation_status(
@@ -1257,12 +1489,29 @@ class FinancialAgent:
                     f"Source file: {source_file}\n"
                     f"Page: {display_page}\n"
                     f"Retrieval distance: {distance}\n\n"
-                    f"Content:\n{content}"
+                    "Content:\n"
+                    "<document_content>\n"
+                    f"{FinancialAgent._escape_document_tags(content)}\n"
+                    "</document_content>"
                 )
             )
 
         return "\n\n".join(
             context_sections
+        )
+
+    @staticmethod
+    def _escape_document_tags(content: str) -> str:
+        """
+        Stop a document from closing its own data block and smuggling
+        text out as instructions.
+        """
+
+        return re.sub(
+            r"<\s*/?\s*document_content\s*>",
+            "[removed tag]",
+            content,
+            flags=re.IGNORECASE,
         )
 
     @staticmethod
@@ -1360,6 +1609,8 @@ class FinancialAgent:
             "retry_count": 0,
             "retrieval_sufficient": False,
             "deterministic_answer_used": False,
+            "disclaimer": DISCLAIMER,
+            "guardrails": {},
         }
 
     def clear_memory(self) -> None:
